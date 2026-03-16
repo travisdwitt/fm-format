@@ -108,6 +108,13 @@ local function format_var_decls(decls, source, indent, opts)
   for i, decl in ipairs(decls) do
     local name_nodes = decl.node:field("name")
     local value_nodes = decl.node:field("value")
+    if #name_nodes == 0 or #value_nodes == 0 then
+      -- Fallback: emit the raw text if fields are missing
+      local raw = get_text(decl.node, source)
+      local trailing = i < #decls and " ;" or ""
+      table.insert(lines, ind .. strip(raw) .. trailing)
+      goto continue
+    end
     local name = get_text(name_nodes[1], source)
     local value = format_node(value_nodes[1], source, indent + 1, opts)
 
@@ -122,6 +129,7 @@ local function format_var_decls(decls, source, indent, opts)
     else
       table.insert(lines, ind .. name .. " = " .. strip(value) .. trailing)
     end
+    ::continue::
   end
 
   return table.concat(lines, "\n")
@@ -556,6 +564,20 @@ function M.format(bufnr, opts)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   if bufnr == 0 then
     bufnr = vim.api.nvim_get_current_buf()
+  end
+
+  -- Strip carriage returns (\r) that appear as ^M in the buffer,
+  -- which can cause the tree-sitter parser to produce malformed nodes
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local cleaned = false
+  for i, line in ipairs(lines) do
+    if line:find("\r") then
+      lines[i] = line:gsub("\r", "")
+      cleaned = true
+    end
+  end
+  if cleaned then
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
   end
 
   local ok, parser = pcall(vim.treesitter.get_parser, bufnr, "filemaker")
