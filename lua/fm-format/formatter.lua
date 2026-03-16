@@ -498,17 +498,23 @@ function M.format(bufnr, opts)
     bufnr = vim.api.nvim_get_current_buf()
   end
 
-  -- Strip \r that cause the tree-sitter parser to produce malformed nodes
+  -- Convert \r (Micro-style line endings) to proper \n line breaks so the
+  -- tree-sitter parser sees individual lines instead of one collapsed string
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local cleaned = false
-  for i, line in ipairs(lines) do
-    local clean, n = line:gsub("\r", "")
-    if n > 0 then
-      lines[i] = clean
-      cleaned = true
+  local expanded = {}
+  local needs_update = false
+  for _, line in ipairs(lines) do
+    if line:find("\r") then
+      needs_update = true
+      for _, part in ipairs(vim.split(line, "\r", { plain = true })) do
+        expanded[#expanded + 1] = part
+      end
+    else
+      expanded[#expanded + 1] = line
     end
   end
-  if cleaned then
+  if needs_update then
+    lines = expanded
     vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
   end
 
