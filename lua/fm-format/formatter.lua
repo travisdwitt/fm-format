@@ -6,6 +6,19 @@ local DEFAULT_OPTS = {
   space_in_parens = true, -- Func ( arg ) vs Func(arg)
 }
 
+local MULTILINE_FUNCTIONS = {
+  If = true, Case = true, Let = true, While = true,
+}
+
+local LEAF_TYPES = {
+  string_literal = true,
+  number_literal = true,
+  local_variable = true,
+  global_variable = true,
+  literal_text = true,
+  field_reference = true,
+}
+
 local function make_indent(level, opts)
   return string.rep(" ", level * opts.indent_size)
 end
@@ -23,15 +36,21 @@ local function is_multiline(text)
   return text:find("\n") ~= nil
 end
 
--- Strip leading/trailing whitespace
 local function strip(text)
   return text:match("^%s*(.-)%s*$")
 end
 
--- Forward declaration
+local function get_keyword(node, source, default)
+  for i = 0, node:child_count() - 1 do
+    if node:child(i):type() == "keyword" then
+      return get_text(node:child(i), source)
+    end
+  end
+  return default
+end
+
 local format_node
 
--- Format a comment with proper indentation
 local function format_comment(node, source, indent, opts)
   local text = get_text(node, source)
   local ind = make_indent(indent, opts)
@@ -40,67 +59,46 @@ local function format_comment(node, source, indent, opts)
     return ind .. text
   end
 
-  -- Block comment: re-indent each line
   local lines = vim.split(text, "\n")
   local result = {}
   for i, line in ipairs(lines) do
     if i == 1 then
-      table.insert(result, ind .. vim.trim(line))
+      result[#result + 1] = ind .. vim.trim(line)
     else
       local trimmed = vim.trim(line)
-      if trimmed == "" then
-        table.insert(result, "")
-      else
-        table.insert(result, ind .. "  " .. trimmed)
-      end
+      result[#result + 1] = trimmed == "" and "" or (ind .. "  " .. trimmed)
     end
   end
   return table.concat(result, "\n")
 end
 
--- Collect structural info from a node's children
 local function collect_parts(node, source)
   local parts = {
     keywords = {},
     var_decls = {},
     expressions = {},
-    comments = {},
     has_brackets = false,
-    all = {},
   }
 
   for i = 0, node:child_count() - 1 do
     local child = node:child(i)
     local ct = child:type()
 
-    local item = { node = child, type = ct, index = i }
-
     if ct == "keyword" then
-      table.insert(parts.keywords, item)
-      item.category = "keyword"
+      parts.keywords[#parts.keywords + 1] = { node = child }
     elseif ct == "variable_declaration" then
-      table.insert(parts.var_decls, item)
-      item.category = "var_decl"
-    elseif ct == "line_comment" or ct == "block_comment" then
-      table.insert(parts.comments, item)
-      item.category = "comment"
+      parts.var_decls[#parts.var_decls + 1] = { node = child }
     elseif ct == "[" or ct == "]" then
       parts.has_brackets = true
-      item.category = "bracket"
-    elseif child:named() and ct ~= "function_name" and ct ~= "get_property" and ct ~= "operator" then
-      table.insert(parts.expressions, item)
-      item.category = "expression"
-    else
-      item.category = "other"
+    elseif child:named() and not is_comment(child)
+        and ct ~= "function_name" and ct ~= "get_property" and ct ~= "operator" then
+      parts.expressions[#parts.expressions + 1] = { node = child }
     end
-
-    table.insert(parts.all, item)
   end
 
   return parts
 end
 
--- Format a list of variable declarations
 local function format_var_decls(decls, source, indent, opts)
   local ind = make_indent(indent, opts)
   local lines = {}
@@ -109,25 +107,20 @@ local function format_var_decls(decls, source, indent, opts)
     local name_nodes = decl.node:field("name")
     local value_nodes = decl.node:field("value")
     if #name_nodes == 0 or #value_nodes == 0 then
-      -- Fallback: emit the raw text if fields are missing
-      local raw = get_text(decl.node, source)
       local trailing = i < #decls and " ;" or ""
-      table.insert(lines, ind .. strip(raw) .. trailing)
+      lines[#lines + 1] = ind .. strip(get_text(decl.node, source)) .. trailing
       goto continue
     end
+
     local name = get_text(name_nodes[1], source)
     local value = format_node(value_nodes[1], source, indent + 1, opts)
-
-    local trailing = ""
-    if i < #decls then
-      trailing = " ;"
-    end
+    local trailing = i < #decls and " ;" or ""
 
     if is_multiline(value) then
-      table.insert(lines, ind .. name .. " =")
-      table.insert(lines, value .. trailing)
+      lines[#lines + 1] = ind .. name .. " ="
+      lines[#lines + 1] = value .. trailing
     else
-      table.insert(lines, ind .. name .. " = " .. strip(value) .. trailing)
+      lines[#lines + 1] = ind .. name .. " = " .. strip(value) .. trailing
     end
     ::continue::
   end
@@ -135,55 +128,40 @@ local function format_var_decls(decls, source, indent, opts)
   return table.concat(lines, "\n")
 end
 
--- Format Let expression
 local function format_let(node, source, indent, opts)
   local ind = make_indent(indent, opts)
   local ind1 = make_indent(indent + 1, opts)
-
   local parts = collect_parts(node, source)
   local keyword = #parts.keywords > 0 and get_text(parts.keywords[1].node, source) or "Let"
-
   local lines = { ind .. keyword .. " (" }
 
   if parts.has_brackets then
-    table.insert(lines, ind1 .. "[")
-
-    local var_text = format_var_decls(parts.var_decls, source, indent + 2, opts)
-    table.insert(lines, var_text)
-
-    table.insert(lines, ind1 .. "] ;")
-    table.insert(lines, "")
+    lines[#lines + 1] = ind1 .. "["
+    lines[#lines + 1] = format_var_decls(parts.var_decls, source, indent + 2, opts)
+    lines[#lines + 1] = ind1 .. "] ;"
+    lines[#lines + 1] = ""
 
     if #parts.expressions > 0 then
-      local result = parts.expressions[#parts.expressions]
-      local result_text = format_node(result.node, source, indent + 1, opts)
-      table.insert(lines, result_text)
+      lines[#lines + 1] = format_node(parts.expressions[#parts.expressions].node, source, indent + 1, opts)
     end
   else
-    -- Simple form: Let ( $var = val ; result )
     if #parts.var_decls > 0 then
-      local var_text = format_var_decls(parts.var_decls, source, indent + 1, opts)
-      table.insert(lines, var_text .. " ;")
+      lines[#lines + 1] = format_var_decls(parts.var_decls, source, indent + 1, opts) .. " ;"
     end
-    table.insert(lines, "")
+    lines[#lines + 1] = ""
 
     if #parts.expressions > 0 then
-      local result = parts.expressions[#parts.expressions]
-      local result_text = format_node(result.node, source, indent + 1, opts)
-      table.insert(lines, result_text)
+      lines[#lines + 1] = format_node(parts.expressions[#parts.expressions].node, source, indent + 1, opts)
     end
   end
 
-  table.insert(lines, ind .. ")")
+  lines[#lines + 1] = ind .. ")"
   return table.concat(lines, "\n")
 end
 
--- Format If expression
 local function format_if(node, source, indent, opts)
   local ind = make_indent(indent, opts)
-
-  local parts = collect_parts(node, source)
-  local keyword = #parts.keywords > 0 and get_text(parts.keywords[1].node, source) or "If"
+  local keyword = get_keyword(node, source, "If")
 
   local condition_nodes = node:field("condition")
   local then_nodes = node:field("then")
@@ -193,7 +171,6 @@ local function format_if(node, source, indent, opts)
   local then_text = then_nodes[1] and format_node(then_nodes[1], source, indent + 1, opts) or ""
   local else_text = else_nodes[1] and format_node(else_nodes[1], source, indent + 1, opts) or nil
 
-  -- Try inline
   if not is_multiline(condition_text) and not is_multiline(then_text)
       and (not else_text or not is_multiline(else_text)) then
     local sp = opts.space_in_parens and " " or ""
@@ -211,24 +188,21 @@ local function format_if(node, source, indent, opts)
     end
   end
 
-  -- Multi-line
   local lines = { ind .. keyword .. " (" }
-  table.insert(lines, condition_text .. " ;")
+  lines[#lines + 1] = condition_text .. " ;"
   if else_text then
-    table.insert(lines, then_text .. " ;")
-    table.insert(lines, else_text)
+    lines[#lines + 1] = then_text .. " ;"
+    lines[#lines + 1] = else_text
   else
-    table.insert(lines, then_text)
+    lines[#lines + 1] = then_text
   end
-  table.insert(lines, ind .. ")")
+  lines[#lines + 1] = ind .. ")"
   return table.concat(lines, "\n")
 end
 
--- Format Case expression
 local function format_case(node, source, indent, opts)
   local ind = make_indent(indent, opts)
   local ind1 = make_indent(indent + 1, opts)
-
   local parts = collect_parts(node, source)
   local keyword = #parts.keywords > 0 and get_text(parts.keywords[1].node, source) or "Case"
 
@@ -236,7 +210,6 @@ local function format_case(node, source, indent, opts)
   local num_exprs = #exprs
   local has_default = (num_exprs % 2 == 1)
   local num_pairs = math.floor(num_exprs / 2)
-
   local lines = { ind .. keyword .. " (" }
 
   for p = 1, num_pairs do
@@ -244,53 +217,43 @@ local function format_case(node, source, indent, opts)
     local result_idx = test_idx + 1
     local test_text = format_node(exprs[test_idx].node, source, indent + 1, opts)
     local result_text = format_node(exprs[result_idx].node, source, indent + 1, opts)
-
-    local trailing = ""
-    if p < num_pairs or has_default then
-      trailing = " ;"
-    end
-
-    -- Try to fit pair on one line
+    local trailing = (p < num_pairs or has_default) and " ;" or ""
     local pair_line = strip(test_text) .. " ; " .. strip(result_text) .. trailing
 
     if not is_multiline(test_text) and not is_multiline(result_text)
         and #ind1 + #pair_line <= opts.print_width then
-      table.insert(lines, ind1 .. pair_line)
+      lines[#lines + 1] = ind1 .. pair_line
     else
-      table.insert(lines, test_text .. " ;")
-      table.insert(lines, result_text .. trailing)
+      lines[#lines + 1] = test_text .. " ;"
+      lines[#lines + 1] = result_text .. trailing
     end
   end
 
   if has_default then
-    local default_text = format_node(exprs[num_exprs].node, source, indent + 1, opts)
-    table.insert(lines, default_text)
+    lines[#lines + 1] = format_node(exprs[num_exprs].node, source, indent + 1, opts)
   end
 
-  table.insert(lines, ind .. ")")
+  lines[#lines + 1] = ind .. ")"
   return table.concat(lines, "\n")
 end
 
--- Format While expression
 local function format_while(node, source, indent, opts)
   local ind = make_indent(indent, opts)
   local ind1 = make_indent(indent + 1, opts)
-
   local init_vars = {}
   local loop_vars = {}
-  local condition = nil
-  local result = nil
+  local condition, result
   local in_first_bracket = false
   local in_second_bracket = false
   local passed_first_bracket = false
-  local keyword_text = "While"
+  local keyword = "While"
 
   for i = 0, node:child_count() - 1 do
     local child = node:child(i)
     local ct = child:type()
 
     if ct == "keyword" then
-      keyword_text = get_text(child, source)
+      keyword = get_text(child, source)
     elseif ct == "[" then
       if not passed_first_bracket then
         in_first_bracket = true
@@ -306,11 +269,11 @@ local function format_while(node, source, indent, opts)
       end
     elseif ct == "variable_declaration" then
       if in_first_bracket then
-        table.insert(init_vars, { node = child })
+        init_vars[#init_vars + 1] = { node = child }
       elseif in_second_bracket then
-        table.insert(loop_vars, { node = child })
+        loop_vars[#loop_vars + 1] = { node = child }
       end
-    elseif child:named() and not is_comment(child) and ct ~= "keyword" then
+    elseif child:named() and not is_comment(child) then
       if not condition then
         condition = child
       else
@@ -319,58 +282,47 @@ local function format_while(node, source, indent, opts)
     end
   end
 
-  local lines = { ind .. keyword_text .. " (" }
+  local lines = { ind .. keyword .. " (" }
 
-  -- Init variables
-  table.insert(lines, ind1 .. "[")
+  lines[#lines + 1] = ind1 .. "["
   if #init_vars > 0 then
-    local init_text = format_var_decls(init_vars, source, indent + 2, opts)
-    table.insert(lines, init_text)
+    lines[#lines + 1] = format_var_decls(init_vars, source, indent + 2, opts)
   end
-  table.insert(lines, ind1 .. "] ;")
-  table.insert(lines, "")
+  lines[#lines + 1] = ind1 .. "] ;"
+  lines[#lines + 1] = ""
 
-  -- Condition
   if condition then
-    local cond_text = format_node(condition, source, indent + 1, opts)
-    table.insert(lines, cond_text .. " ;")
+    lines[#lines + 1] = format_node(condition, source, indent + 1, opts) .. " ;"
   end
-  table.insert(lines, "")
+  lines[#lines + 1] = ""
 
-  -- Loop variables
-  table.insert(lines, ind1 .. "[")
+  lines[#lines + 1] = ind1 .. "["
   if #loop_vars > 0 then
-    local loop_text = format_var_decls(loop_vars, source, indent + 2, opts)
-    table.insert(lines, loop_text)
+    lines[#lines + 1] = format_var_decls(loop_vars, source, indent + 2, opts)
   end
-  table.insert(lines, ind1 .. "] ;")
-  table.insert(lines, "")
+  lines[#lines + 1] = ind1 .. "] ;"
+  lines[#lines + 1] = ""
 
-  -- Result
   if result then
-    local result_text = format_node(result, source, indent + 1, opts)
-    table.insert(lines, result_text)
+    lines[#lines + 1] = format_node(result, source, indent + 1, opts)
   end
 
-  table.insert(lines, ind .. ")")
+  lines[#lines + 1] = ind .. ")"
   return table.concat(lines, "\n")
 end
 
--- Format function call
 local function format_function_call(node, source, indent, opts)
   local ind = make_indent(indent, opts)
   local sp = opts.space_in_parens and " " or ""
-
-  local func_name = nil
+  local func_name
   local args = {}
 
   for i = 0, node:child_count() - 1 do
     local child = node:child(i)
-    local ct = child:type()
-    if ct == "function_name" then
+    if child:type() == "function_name" then
       func_name = get_text(child, source)
     elseif child:named() and not is_comment(child) then
-      table.insert(args, child)
+      args[#args + 1] = child
     end
   end
 
@@ -380,77 +332,67 @@ local function format_function_call(node, source, indent, opts)
     return ind .. func_name
   end
 
-  -- Format all args at indent+1
   local formatted_args = {}
   local all_single_line = true
   for _, arg in ipairs(args) do
     local text = format_node(arg, source, indent + 1, opts)
-    table.insert(formatted_args, text)
+    formatted_args[#formatted_args + 1] = text
     if is_multiline(text) then
       all_single_line = false
     end
   end
 
-  -- Try inline
-  if all_single_line then
+  if all_single_line and not (MULTILINE_FUNCTIONS[func_name] and #args > 1) then
     local stripped = {}
     for _, text in ipairs(formatted_args) do
-      table.insert(stripped, strip(text))
+      stripped[#stripped + 1] = strip(text)
     end
-    local args_str = table.concat(stripped, " ; ")
-    local inline = func_name .. " (" .. sp .. args_str .. sp .. ")"
+    local inline = func_name .. " (" .. sp .. table.concat(stripped, " ; ") .. sp .. ")"
     if #ind + #inline <= opts.print_width then
       return ind .. inline
     end
   end
 
-  -- Multi-line
   local lines = { ind .. func_name .. " (" }
   for i, text in ipairs(formatted_args) do
-    if i < #args then
-      table.insert(lines, text .. " ;")
-    else
-      table.insert(lines, text)
-    end
+    lines[#lines + 1] = i < #formatted_args and (text .. " ;") or text
   end
-  table.insert(lines, ind .. ")")
+  lines[#lines + 1] = ind .. ")"
   return table.concat(lines, "\n")
 end
 
--- Main recursive formatter
--- Returns a string with absolute indentation on all lines.
--- The `indent` parameter is the base indentation level for this node.
+local FORMATTERS = {
+  function_call = format_function_call,
+  let_expression = format_let,
+  if_expression = format_if,
+  case_expression = format_case,
+  while_expression = format_while,
+}
+
 format_node = function(node, source, indent, opts)
   local t = node:type()
   local ind = make_indent(indent, opts)
 
-  -- Comments
-  if t == "line_comment" or t == "block_comment" then
+  if is_comment(node) then
     return format_comment(node, source, indent, opts)
   end
 
-  -- Leaf nodes
-  if t == "string_literal" or t == "number_literal"
-      or t == "local_variable" or t == "global_variable"
-      or t == "literal_text" or t == "field_reference" then
+  if LEAF_TYPES[t] then
     return ind .. get_text(node, source)
   end
 
-  -- Parenthesized expression
   if t == "parenthesized_expression" then
     local inner = node:named_child(0)
     if inner and not is_comment(inner) then
       local inner_text = format_node(inner, source, indent, opts)
       if is_multiline(inner_text) then
         return ind .. "(\n" .. inner_text .. "\n" .. ind .. ")"
-      else
-        return ind .. "(" .. strip(inner_text) .. ")"
       end
+      return ind .. "(" .. strip(inner_text) .. ")"
     end
     return ind .. get_text(node, source)
   end
 
-  -- Variable declaration
   if t == "variable_declaration" then
     local name_nodes = node:field("name")
     local value_nodes = node:field("value")
@@ -459,14 +401,12 @@ format_node = function(node, source, indent, opts)
       local value = format_node(value_nodes[1], source, indent + 1, opts)
       if is_multiline(value) then
         return ind .. name .. " =\n" .. value
-      else
-        return ind .. name .. " = " .. strip(value)
       end
+      return ind .. name .. " = " .. strip(value)
     end
     return ind .. get_text(node, source)
   end
 
-  -- Binary expression
   if t == "binary_expression" then
     local left, op, right
     for i = 0, node:child_count() - 1 do
@@ -483,13 +423,23 @@ format_node = function(node, source, indent, opts)
     end
     if left and op and right then
       local left_text = format_node(left, source, indent, opts)
-      local right_text = format_node(right, source, indent, opts)
-      return strip(left_text) .. " " .. op .. " " .. strip(right_text)
+      local right_text = format_node(right, source, indent + 1, opts)
+
+      if is_multiline(left_text) or is_multiline(right_text) then
+        return left_text .. " " .. op .. "\n" .. right_text
+      end
+
+      local inline = strip(left_text) .. " " .. op .. " " .. strip(right_text)
+      if #ind + #inline <= opts.print_width then
+        return ind .. inline
+      end
+
+      return ind .. strip(left_text) .. " " .. op .. "\n"
+             .. make_indent(indent + 1, opts) .. strip(right_text)
     end
     return ind .. get_text(node, source)
   end
 
-  -- Unary expression
   if t == "unary_expression" then
     local op, expr
     for i = 0, node:child_count() - 1 do
@@ -504,21 +454,20 @@ format_node = function(node, source, indent, opts)
       local expr_text = format_node(expr, source, indent, opts)
       if op == "-" then
         return ind .. "-" .. strip(expr_text)
-      else
-        return ind .. op .. " " .. strip(expr_text)
       end
+      return ind .. op .. " " .. strip(expr_text)
     end
     return ind .. get_text(node, source)
   end
 
-  -- Get function
   if t == "get_function" then
     local func_name_text, prop_text
     for i = 0, node:child_count() - 1 do
       local child = node:child(i)
-      if child:type() == "function_name" then
+      local ct = child:type()
+      if ct == "function_name" then
         func_name_text = get_text(child, source)
-      elseif child:type() == "get_property" then
+      elseif ct == "get_property" then
         prop_text = get_text(child, source)
       end
     end
@@ -526,53 +475,36 @@ format_node = function(node, source, indent, opts)
     return ind .. (func_name_text or "Get") .. " (" .. sp .. (prop_text or "") .. sp .. ")"
   end
 
-  -- Function call
-  if t == "function_call" then
-    return format_function_call(node, source, indent, opts)
+  local formatter = FORMATTERS[t]
+  if formatter then
+    return formatter(node, source, indent, opts)
   end
 
-  -- Control flow
-  if t == "let_expression" then
-    return format_let(node, source, indent, opts)
-  end
-  if t == "if_expression" then
-    return format_if(node, source, indent, opts)
-  end
-  if t == "case_expression" then
-    return format_case(node, source, indent, opts)
-  end
-  if t == "while_expression" then
-    return format_while(node, source, indent, opts)
-  end
-
-  -- Source file
   if t == "source_file" then
     local items = {}
     for i = 0, node:named_child_count() - 1 do
-      local child = node:named_child(i)
-      table.insert(items, format_node(child, source, 0, opts))
+      items[#items + 1] = format_node(node:named_child(i), source, 0, opts)
     end
     return table.concat(items, "\n\n")
   end
 
-  -- Fallback: preserve original text
   return ind .. get_text(node, source)
 end
 
 function M.format(bufnr, opts)
   opts = vim.tbl_deep_extend("force", DEFAULT_OPTS, opts or {})
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  bufnr = bufnr or 0
   if bufnr == 0 then
     bufnr = vim.api.nvim_get_current_buf()
   end
 
-  -- Strip carriage returns (\r) that appear as ^M in the buffer,
-  -- which can cause the tree-sitter parser to produce malformed nodes
+  -- Strip \r that cause the tree-sitter parser to produce malformed nodes
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local cleaned = false
   for i, line in ipairs(lines) do
-    if line:find("\r") then
-      lines[i] = line:gsub("\r", "")
+    local clean, n = line:gsub("\r", "")
+    if n > 0 then
+      lines[i] = clean
       cleaned = true
     end
   end
@@ -592,21 +524,15 @@ function M.format(bufnr, opts)
     return
   end
 
-  local root = trees[1]:root()
-  local formatted = format_node(root, bufnr, 0, opts)
-
-  -- Ensure single trailing newline
+  local formatted = format_node(trees[1]:root(), bufnr, 0, opts)
   formatted = formatted:gsub("\n*$", "")
 
   local new_lines = vim.split(formatted, "\n")
-  table.insert(new_lines, "")
+  new_lines[#new_lines + 1] = ""
 
-  -- Save cursor position
   local cursor = vim.api.nvim_win_get_cursor(0)
-
   vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, new_lines)
 
-  -- Restore cursor (clamp to new line count)
   local max_line = vim.api.nvim_buf_line_count(bufnr)
   cursor[1] = math.min(cursor[1], max_line)
   pcall(vim.api.nvim_win_set_cursor, 0, cursor)
